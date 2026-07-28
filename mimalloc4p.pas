@@ -5,8 +5,6 @@
 { ****************************************************************************** }
 unit mimalloc4p;
 
-{$I ..\..\Z.Define.inc}
-
 interface
 
 implementation
