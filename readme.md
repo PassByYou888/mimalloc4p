@@ -220,6 +220,5 @@ mimalloc4p.UnInstallMemoryHook;
 ---
 
 *by qq600585*
-```
 
 ---
