@@ -59,17 +59,18 @@ Windows 平台使用**预编译动态库**，本仓库已附带：
 
 ### Linux
 
-Linux 下需要自行编译生成 `libmimalloc.so`。步骤如下：
+Linux 下需要自行编译生成 `libmimalloc.so`，并让程序能够加载。推荐将编译好的动态库**部署到项目目录**，避免污染系统环境。
 
 #### 1. 安装依赖
 
-Ubuntu / Debian：
 ```bash
-sudo apt-get install git cmake gcc make
-```
-CentOS / RHEL：
-```bash
-sudo yum install git cmake gcc make
+# Debian / Ubuntu
+sudo apt-get update
+sudo apt-get install git cmake build-essential
+
+# CentOS / RHEL / Fedora
+sudo yum install git cmake gcc-c++ make      # CentOS 7
+sudo dnf install git cmake gcc-c++ make      # Fedora / RHEL 8+
 ```
 
 #### 2. 克隆并编译
@@ -77,29 +78,108 @@ sudo yum install git cmake gcc make
 ```bash
 git clone https://github.com/microsoft/mimalloc.git
 cd mimalloc
-git checkout v2.1.7   # 推荐使用稳定版本
-mkdir -p out/release
-cd out/release
-cmake ../..
-make -j4
+git checkout v2.1.7   # 推荐使用稳定版本（也可用最新 tag）
+mkdir build && cd build
+cmake .. -DMI_BUILD_SHARED=ON   # 确保生成动态库
+make -j$(nproc)
 ```
 
-编译完成后，动态库位于 `out/release/libmimalloc.so`。
+编译完成后，`build` 目录下会出现：
 
-#### 3. 安装到系统（可选）
+- 真正的动态库文件：`libmimalloc.so.2.4`（版本号可能不同）
+- 符号链接：`libmimalloc.so.2` → `libmimalloc.so.2.4`
+- 符号链接：`libmimalloc.so` → `libmimalloc.so.2`
+
+#### 3. 部署到项目目录（推荐）
+
+将动态库及其符号链接完整复制到你的 Pascal 项目输出目录（或统一的 `lib` 子目录）。假设你的可执行文件存放在 `~/myapp/`：
+
+```bash
+# 复制到可执行文件所在目录
+cp -a libmimalloc.so.2.4 ~/myapp/
+cp -a libmimalloc.so.2 ~/myapp/
+cp -a libmimalloc.so ~/myapp/
+
+# 或者复制到子目录 lib/ 中
+mkdir -p ~/myapp/lib
+cp -a libmimalloc.so.2.4 ~/myapp/lib/
+cp -a libmimalloc.so.2 ~/myapp/lib/
+cp -a libmimalloc.so ~/myapp/lib/
+```
+
+#### 4. 让程序找到动态库
+
+程序运行时，系统必须能找到 `libmimalloc.so`。常见方法如下（任选其一）：
+
+**方法 A：运行时设置环境变量（临时）**
+
+```bash
+# 如果库与可执行文件同目录
+LD_LIBRARY_PATH=. ./myapp
+
+# 如果库放在 lib/ 子目录
+LD_LIBRARY_PATH=./lib ./myapp
+```
+
+**方法 B：编译时写入 RPATH（一劳永逸，强烈推荐）**
+
+使用 FreePascal 编译时，通过 `-k` 向链接器传递 `-rpath` 选项，使程序自动在指定路径查找动态库。
+
+- 库与可执行文件同目录：
+  ```bash
+  fpc -k'-rpath=$ORIGIN/' yourprogram.pas
+  ```
+- 库在 `lib` 子目录：
+  ```bash
+  fpc -Fl./lib -k'-rpath=$ORIGIN/lib' yourprogram.pas
+  ```
+
+> `$ORIGIN` 表示可执行文件自身所在的目录。编译后可用 `readelf -d myapp | grep RPATH` 验证 RPATH 是否生效。
+
+**方法 C：安装到系统目录（全局可用）**
 
 ```bash
 sudo make install   # 默认安装到 /usr/local/lib
+sudo ldconfig        # 更新动态链接器缓存
 ```
 
-#### 4. 验证编译是否成功
+之后所有程序都能直接使用，但可能与其他软件冲突，生产环境不推荐。
 
-你可以在 `out/release` 目录下编写一个极简测试程序，或运行本仓库提供的验证脚本 `verify_mimalloc.sh`（见项目根目录）。
+#### 5. 验证库是否正常工作
 
-快速测试（假设 `test.c` 内容为调用 `mi_malloc` / `mi_free`）：
+你可以用一段简单的 C 代码测试编译好的动态库是否能正常加载：
+
+```c
+// test.c
+#include <mimalloc.h>
+#include <stdio.h>
+int main() {
+    void* p = mi_malloc(64);
+    if (p) {
+        printf("mimalloc works!\n");
+        mi_free(p);
+        return 0;
+    }
+    return 1;
+}
+```
+
+编译并运行：
+
 ```bash
-gcc -I../include -L. -Wl,-rpath=. test.c -lmimalloc -o test
+# 注意：-I 指向 mimalloc 源码的 include 目录，-L. 指向 build 目录
+gcc test.c -I../include -L. -Wl,-rpath=. -lmimalloc -lpthread -lrt -o test
 ./test
+```
+
+如果输出 `mimalloc works!`，说明动态库构建成功且可正常使用。
+
+你也可以直接运行 mimalloc 自带的测试套件（需在 build 目录下）：
+
+```bash
+cmake .. -DMI_BUILD_TESTS=ON
+make -j$(nproc)
+ctest
 ```
 
 ---
@@ -121,8 +201,8 @@ make install clean
 ```bash
 git clone https://github.com/microsoft/mimalloc.git
 cd mimalloc
-mkdir -p out/release && cd out/release
-cmake ../..
+mkdir -p build && cd build
+cmake .. -DMI_BUILD_SHARED=ON
 make -j4
 sudo make install
 ```
@@ -137,8 +217,8 @@ sudo make install
 ```bash
 git clone https://github.com/microsoft/mimalloc.git
 cd mimalloc
-mkdir -p out/release && cd out/release
-cmake ../..
+mkdir -p build && cd build
+cmake .. -DMI_BUILD_SHARED=ON
 make -j4
 sudo make install
 ```
@@ -221,4 +301,3 @@ mimalloc4p.UnInstallMemoryHook;
 
 *by qq600585*
 
----
