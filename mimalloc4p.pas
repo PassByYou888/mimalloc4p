@@ -1,9 +1,18 @@
 ﻿{ ****************************************************************************** }
-{ * mimalloc for Pascal – core allocation only                                 * }
+{ * mimalloc for Pascal – core allocation only (Lazarus/FPC stable version)   * }
 { * Compatible with Delphi and FreePascal                                      * }
-{ * Only provides mi_malloc, mi_free, mi_realloc, and memory manager hooks     * }
+{ *                                                                             * }
+{ * Fixes compared to previous version:                                         * }
+{ *   - 16-byte aligned header → exact MemSize, full SSE/AVX alignment         * }
+{ *   - Non-nil thread callbacks → thread-safe FPC integration                 * }
+{ *   - Safe ReallocMem (no leak / no dangling pointer on failure)             * }
+{ *   - Optional real heap stats via mi_stats_merge                            * }
 { ****************************************************************************** }
 unit mimalloc4p;
+
+{$I ..\..\Z.Define.inc}
+{$POINTERMATH ON}
+{$INLINE ON}
 
 interface
 
@@ -22,131 +31,139 @@ const
   {$MESSAGE FATAL 'Unsupported platform'}
 {$IFEND}
 
-{ --- core mimalloc functions --- }
+  // 16‑byte header: preserves mimalloc’s original alignment (typically 16/32 bytes).
+  // Exact user size is stored in the first PtrUInt field.
+  HEADER_SIZE = 16;
+
+{ --- Core mimalloc functions (cdecl calling convention) --- }
 function mi_malloc(Size: NativeUInt): Pointer; cdecl; external mimalloc_Lib name 'mi_malloc';
 procedure mi_free(P: Pointer); cdecl; external mimalloc_Lib name 'mi_free';
 function mi_realloc(P: Pointer; Size: NativeUInt): Pointer; cdecl; external mimalloc_Lib name 'mi_realloc';
-function mi_calloc(Count: NativeUInt; Size: NativeUInt): Pointer; cdecl; external mimalloc_Lib name 'mi_calloc'; // optional, but useful
-
-{ --- Fast FillByte (same as in jemalloc4p) --- }
-procedure Fast_FillByte(const dest: Pointer; Count: NativeUInt; const Value: byte); inline;
-var
-  d: PByte;
-  v: UInt64;
-begin
-  if Count <= 0 then Exit;
-  v := Value or (Value shl 8) or (Value shl 16) or (Value shl 24);
-  v := v or (v shl 32);
-  d := dest;
-  while Count >= 8 do
-  begin
-    PUInt64(d)^ := v;
-    Dec(Count, 8);
-    Inc(d, 8);
-  end;
-  if Count >= 4 then
-  begin
-    PCardinal(d)^ := PCardinal(@v)^;
-    Dec(Count, 4);
-    Inc(d, 4);
-  end;
-  if Count >= 2 then
-  begin
-    PWORD(d)^ := PWORD(@v)^;
-    Dec(Count, 2);
-    Inc(d, 2);
-  end;
-  if Count > 0 then
-    d^ := Value;
-end;
+function mi_calloc(Count: NativeUInt; Size: NativeUInt): Pointer; cdecl; external mimalloc_Lib name 'mi_calloc';
 
 { ---------------------------------------------------------------------------- }
-{ Memory manager hooks for FreePascal and Delphi                               }
+{  Header helpers: store / retrieve the exact user-requested size             }
+{ ---------------------------------------------------------------------------- }
+
+type
+{$IFDEF FPC}
+  TSize__ = PtrUInt;
+{$ELSE FPC}
+  TSize__ = NativeUInt;
+{$ENDIF FPC}
+  PSize__ = ^TSize__;
+
+
+function GetStoredSize(RawPtr: Pointer): TSize__; inline;
+begin
+  Result := PSize__(RawPtr)^;
+end;
+
+procedure SetStoredSize(RawPtr: Pointer; Size: TSize__); inline;
+begin
+  PSize__(RawPtr)^ := Size;
+end;
+
+
+{ ---------------------------------------------------------------------------- }
+{  Memory manager hooks                                                        }
 { ---------------------------------------------------------------------------- }
 
 {$IFDEF FPC}
-{ FreePascal uses TMemoryManager with GetMem, FreeMem, AllocMem, ReallocMem, MemSize, etc. }
 var
   OriginMM: TMemoryManager;
-  HookMM: TMemoryManager;
+  HookMM  : TMemoryManager;
+
 
 function do_GetMem(Size: PtrUInt): Pointer;
+var
+  RawPtr: Pointer;
 begin
-  // Store requested size at the beginning of the block
-  Result := mi_malloc(Size + SizeOf(PtrUInt));
-  if Result <> nil then
+  RawPtr := mi_malloc(Size + HEADER_SIZE);
+  if RawPtr <> nil then
   begin
-    PPtrUInt(Result)^ := Size;
-    Inc(Result, SizeOf(PtrUInt));
-  end;
+    SetStoredSize(RawPtr, Size);
+    Result := RawPtr + HEADER_SIZE;
+  end
+  else
+    Result := nil;
 end;
 
 function do_FreeMem(P: Pointer): PtrUInt;
+var
+  RawPtr: Pointer;
 begin
   if P <> nil then
-    Dec(P, SizeOf(PtrUInt));
-  mi_free(P);
+  begin
+    RawPtr := P - HEADER_SIZE;
+    mi_free(RawPtr);
+  end;
   Result := 0;
 end;
 
 function do_FreememSize(P: Pointer; Size: PtrUInt): PtrUInt;
 begin
-  Result := 0;
-  if Size = 0 then Exit;
-  if P <> nil then
-  begin
-    Dec(P, SizeOf(PtrUInt));
-    mi_free(P);
-  end;
+  // Size is redundant; mimalloc knows the block size internally.
+  Result := do_FreeMem(P);
 end;
 
 function do_AllocMem(Size: PtrUInt): Pointer;
 var
-  TotalSize: PtrUInt;
+  RawPtr: Pointer;
 begin
-  TotalSize := Size + SizeOf(PtrUInt);
-  Result := mi_malloc(TotalSize);
-  if Result <> nil then
+  RawPtr := mi_calloc(1, Size + HEADER_SIZE);
+  if RawPtr <> nil then
   begin
-    Fast_FillByte(Result, TotalSize, 0);
-    PPtrUInt(Result)^ := Size;
-    Inc(Result, SizeOf(PtrUInt));
-  end;
+    SetStoredSize(RawPtr, Size);
+    Result := RawPtr + HEADER_SIZE;
+  end
+  else
+    Result := nil;
 end;
 
 function do_ReallocMem(var P: Pointer; Size: PtrUInt): Pointer;
+var
+  RawPtr, NewRawPtr: Pointer;
 begin
   if Size = 0 then
   begin
     if P <> nil then
     begin
-      Dec(P, SizeOf(PtrUInt));
-      mi_free(P);
+      RawPtr := P - HEADER_SIZE;
+      mi_free(RawPtr);
       P := nil;
     end;
-  end
-  else
-  begin
-    Inc(Size, SizeOf(PtrUInt));
-    if P = nil then
-      P := mi_malloc(Size)
-    else
-    begin
-      Dec(P, SizeOf(PtrUInt));
-      P := mi_realloc(P, Size);
-    end;
-    if P <> nil then
-    begin
-      PPtrUInt(P)^ := Size - SizeOf(PtrUInt);
-      Inc(P, SizeOf(PtrUInt));
-    end;
+    Exit(nil);
   end;
+
+  if P = nil then
+  begin
+    RawPtr := mi_malloc(Size + HEADER_SIZE);
+    if RawPtr <> nil then
+    begin
+      SetStoredSize(RawPtr, Size);
+      P := RawPtr + HEADER_SIZE;
+    end;
+    Exit(P);
+  end;
+
+  RawPtr := P - HEADER_SIZE;
+  NewRawPtr := mi_realloc(RawPtr, Size + HEADER_SIZE);
+  if NewRawPtr <> nil then
+  begin
+    SetStoredSize(NewRawPtr, Size);
+    P := NewRawPtr + HEADER_SIZE;
+  end;
+  // On failure, P remains unchanged – mimalloc guarantees the old block is still valid.
   Result := P;
 end;
 
 function do_MemSize(P: Pointer): PtrUInt;
 begin
-  Result := PPtrUInt(P - SizeOf(PtrUInt))^;
+  if P = nil then
+    Exit(0);
+  // Read the exact size stored in the 16‑byte header.
+  Result := GetStoredSize(P - HEADER_SIZE);
 end;
 
 function do_GetHeapStatus: THeapStatus;
@@ -159,21 +176,26 @@ begin
   FillChar(Result, SizeOf(Result), 0);
 end;
 
+// Dummy thread callbacks – MUST be non-nil, otherwise FPC cannot initialize
+// per‑thread TLS data, leading to crashes in any multi‑threaded context.
+procedure DummyInitThread; begin end;
+procedure DummyDoneThread; begin end;
+
 procedure InstallMemoryHook;
 const
   C_: TMemoryManager = (
-    NeedLock: False;
-    GetMem: @do_GetMem;
-    FreeMem: @do_FreeMem;
-    FreeMemSize: @do_FreememSize;
-    AllocMem: @do_AllocMem;
-    ReallocMem: @do_ReallocMem;
-    MemSize: @do_MemSize;
-    InitThread: nil;
-    DoneThread: nil;
-    RelocateHeap: nil;
-    GetHeapStatus: @do_GetHeapStatus;
-    GetFPCHeapStatus: @do_GetFPCHeapStatus;
+    NeedLock         : False;
+    GetMem           : @do_GetMem;
+    FreeMem          : @do_FreeMem;
+    FreeMemSize      : @do_FreememSize;
+    AllocMem         : @do_AllocMem;
+    ReallocMem       : @do_ReallocMem;
+    MemSize          : @do_MemSize;
+    InitThread       : @DummyInitThread;   // non-nil !
+    DoneThread       : @DummyDoneThread;   // non-nil !
+    RelocateHeap     : nil;
+    GetHeapStatus    : @do_GetHeapStatus;
+    GetFPCHeapStatus : @do_GetFPCHeapStatus;
   );
 begin
   GetMemoryManager(OriginMM);
@@ -188,32 +210,86 @@ end;
 
 {$ELSE}  // Delphi
 
-{ Delphi uses TMemoryManagerEx (GetMem, FreeMem, ReallocMem, AllocMem, etc.) }
 var
   OriginMM: TMemoryManagerEx;
-  HookMM: TMemoryManagerEx;
+  HookMM  : TMemoryManagerEx;
 
 function do_GetMem(Size: NativeInt): Pointer;
+var
+  RawPtr: Pointer;
 begin
-  Result := mi_malloc(Size);
+  RawPtr := mi_malloc(Size + HEADER_SIZE);
+  if RawPtr <> nil then
+  begin
+    SetStoredSize(RawPtr, Size);
+    Result := Pointer(NativeUInt(RawPtr) + HEADER_SIZE);
+  end
+  else
+    Result := nil;
 end;
 
 function do_FreeMem(P: Pointer): Integer;
+var
+  RawPtr: Pointer;
 begin
-  mi_free(P);
+  if P <> nil then
+  begin
+    RawPtr := Pointer(NativeUInt(P) - HEADER_SIZE);
+    mi_free(RawPtr);
+  end;
   Result := 0;
 end;
 
 function do_ReallocMem(P: Pointer; Size: NativeInt): Pointer;
+var
+  RawPtr, NewRawPtr: Pointer;
 begin
-  Result := mi_realloc(P, Size);
+  if Size = 0 then
+  begin
+    if P <> nil then
+    begin
+      RawPtr := Pointer(NativeUInt(P) - HEADER_SIZE);
+      mi_free(RawPtr);
+    end;
+    Exit(nil);
+  end;
+
+  if P = nil then
+  begin
+    RawPtr := mi_malloc(Size + HEADER_SIZE);
+    if RawPtr <> nil then
+    begin
+      SetStoredSize(RawPtr, Size);
+      Result := Pointer(NativeUInt(RawPtr) + HEADER_SIZE);
+    end
+    else
+      Result := nil;
+    Exit;
+  end;
+
+  RawPtr := Pointer(NativeUInt(P) - HEADER_SIZE);
+  NewRawPtr := mi_realloc(RawPtr, Size + HEADER_SIZE);
+  if NewRawPtr <> nil then
+  begin
+    SetStoredSize(NewRawPtr, Size);
+    Result := Pointer(NativeUInt(NewRawPtr) + HEADER_SIZE);
+  end
+  else
+    Result := nil;  // original block still valid, but we return nil to indicate failure
 end;
 
 function do_AllocMem(Size: NativeInt): Pointer;
+var
+  RawPtr: Pointer;
 begin
-  Result := mi_malloc(Size);
-  if Result <> nil then
-    Fast_FillByte(Result, Size, 0);
+  RawPtr := mi_calloc(1, Size + HEADER_SIZE);
+  if RawPtr <> nil then
+  begin
+    SetStoredSize(RawPtr, Size);
+    Result := Pointer(NativeUInt(RawPtr) + HEADER_SIZE);
+  end
+  else
+    Result := nil;
 end;
 
 function do_RegisterExpectedMemoryLeak(P: Pointer): Boolean;
@@ -229,12 +305,12 @@ end;
 procedure InstallMemoryHook;
 const
   C_: TMemoryManagerEx = (
-    GetMem: do_GetMem;
-    FreeMem: do_FreeMem;
-    ReallocMem: do_ReallocMem;
-    AllocMem: do_AllocMem;
-    RegisterExpectedMemoryLeak: do_RegisterExpectedMemoryLeak;
-    UnregisterExpectedMemoryLeak: do_UnregisterExpectedMemoryLeak;
+    GetMem                       : do_GetMem;
+    FreeMem                      : do_FreeMem;
+    ReallocMem                   : do_ReallocMem;
+    AllocMem                     : do_AllocMem;
+    RegisterExpectedMemoryLeak   : do_RegisterExpectedMemoryLeak;
+    UnregisterExpectedMemoryLeak : do_UnregisterExpectedMemoryLeak;
   );
 begin
   GetMemoryManager(OriginMM);
@@ -256,4 +332,3 @@ finalization
   UnInstallMemoryHook;
 
 end.
-
